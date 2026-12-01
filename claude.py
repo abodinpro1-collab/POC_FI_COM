@@ -4700,6 +4700,25 @@ def compute_kpis_for_scoring(df):
     return df
 
 
+def get_commune_kpi_row(nom, dep, annee):
+    """
+    Ligne KPI + score d'une commune de n'importe quel département (comparaison France entière).
+    Le score V3 est absolu (indépendant du département), il est donc comparable d'un département à l'autre.
+    Retourne None si la commune n'est pas trouvée pour cette année.
+    """
+    df = fetch_communes(dep, annee)
+    if df is None or df.empty:
+        return None
+    df = df[df['Commune'] == nom]
+    if df.empty:
+        return None
+    df = compute_kpis_for_scoring(df)
+    row = df.iloc[0].copy()
+    row['Score'] = score_sante_financiere_v3(row, df)
+    row["Niveau d'alerte"] = niveau_alerte_v3(row['Score'])
+    return row
+
+
 def fetch_all_years_for_department(dep, years=None):
     """Récupère et score toutes les communes d'un département pour chaque année."""
     if years is None:
@@ -5477,14 +5496,53 @@ else:
         
         commune_selectionnee = st.selectbox("Choisir une commune", df_filtered['Commune'].sort_values())
 
-        # Communes de comparaison (même département, sans filtre de niveau d'alerte)
-        communes_comparaison = st.multiselect(
-            "⚖️ Communes de comparaison (3 maximum)",
-            [c for c in df_kpi['Commune'].sort_values().unique() if c != commune_selectionnee],
-            max_selections=3,
-            key="communes_comparaison",
-            help="Ces communes apparaîtront dans la section « Comparaison » ci-dessous et dans le rapport PDF."
-        )
+        # Communes de comparaison : France entière (sans filtre de niveau d'alerte).
+        # On choisit un département, puis des communes de ce département ; les communes déjà
+        # retenues restent sélectionnées quand on change de département, ce qui permet de
+        # mélanger plusieurs départements (ex. communes littorales d'autres départements).
+        # Valeurs stockées : tuples (nom de commune, département).
+        if st.session_state.get("_comp_dept_suivi") != dept_selection:
+            # Le département de recherche suit le département analysé quand celui-ci change
+            st.session_state["_comp_dept_suivi"] = dept_selection
+            st.session_state["comp_dept_select"] = dept_selection
+
+        col_comp_dep, col_comp_communes = st.columns([1, 3])
+        with col_comp_dep:
+            dept_comparaison = st.selectbox(
+                "Département des communes de comparaison",
+                departements_dispo,
+                key="comp_dept_select",
+                help="Choisissez n'importe quel département pour y chercher des communes de comparaison. "
+                     "Les communes déjà retenues restent sélectionnées quand vous changez de département."
+            )
+
+        _commune_principale = (commune_selectionnee, dept_selection)
+        _deja_choisies = [
+            t for t in st.session_state.get("communes_comparaison_nat", [])
+            if tuple(t) != _commune_principale
+        ]
+        if dept_comparaison == dept_selection:
+            _noms_dept = df_kpi['Commune'].dropna().unique()
+        else:
+            _df_dept_comp = fetch_communes(dept_comparaison, annee_selection)
+            _noms_dept = _df_dept_comp['Commune'].dropna().unique() if not _df_dept_comp.empty else []
+        _options_comp = list(dict.fromkeys(
+            [tuple(t) for t in _deja_choisies]
+            + [(n, dept_comparaison) for n in sorted(_noms_dept) if (n, dept_comparaison) != _commune_principale]
+        ))
+
+        with col_comp_communes:
+            communes_comparaison = st.multiselect(
+                "⚖️ Communes de comparaison (3 maximum, tous départements)",
+                _options_comp,
+                default=None,
+                format_func=lambda t: f"{t[0]} ({t[1]})",
+                max_selections=3,
+                key="communes_comparaison_nat",
+                help="Ces communes apparaîtront dans la section « Comparaison » ci-dessous et dans le rapport PDF."
+            )
+            if dept_comparaison != dept_selection and len(_noms_dept) == 0:
+                st.caption(f"Aucune donnée {annee_selection} disponible pour le département {dept_comparaison}.")
         
         if commune_selectionnee:
             commune_data = df_filtered[df_filtered['Commune'] == commune_selectionnee].iloc[0]
@@ -6017,39 +6075,64 @@ else:
         # === COMPARAISON AVEC D'AUTRES COMMUNES ===
         comparaison_pdf = None
         if commune_selectionnee and communes_comparaison:
-            st.markdown("---")
-            st.subheader(f"⚖️ Comparaison avec d'autres communes")
-            st.markdown(f"*{commune_selectionnee} comparée à : {', '.join(communes_comparaison)} ({annee_selection})*")
-            if _has_2025:
-                st.caption(f"📝 {commune_selectionnee} : indicateurs calculés sur les données 2025 saisies manuellement.")
+            # Une erreur dans la comparaison ne doit pas masquer la suite de la page
+            # (export PDF, exports, synthèse départementale)
+            try:
+                st.markdown("---")
+                st.subheader(f"⚖️ Comparaison avec d'autres communes")
+                if _has_2025:
+                    st.caption(f"📝 {commune_selectionnee} : indicateurs calculés sur les données 2025 saisies manuellement.")
 
-            rows_comparaison = [commune_data_radar] + [
-                df_kpi[df_kpi['Commune'] == c].iloc[0] for c in communes_comparaison
-            ]
-            st.dataframe(build_comparison_table(rows_comparaison), use_container_width=True, hide_index=True)
+                # Lignes KPI des communes de comparaison (n'importe quel département).
+                # Une commune d'un autre département est libellée « NOM (dépt) » dans le tableau,
+                # les graphiques et le PDF.
+                rows_comparaison = [commune_data_radar]
+                communes_comp_retenues = []  # (libellé, nom, département)
+                with st.spinner("Chargement des communes de comparaison..."):
+                    for _nom_c, _dep_c in communes_comparaison:
+                        if _dep_c == dept_selection and (df_kpi['Commune'] == _nom_c).any():
+                            _row_c = df_kpi[df_kpi['Commune'] == _nom_c].iloc[0].copy()
+                        else:
+                            _row_c = get_commune_kpi_row(_nom_c, _dep_c, annee_selection)
+                        if _row_c is None:
+                            st.warning(f"Données {annee_selection} introuvables pour {_nom_c} ({_dep_c}) — commune ignorée.")
+                            continue
+                        _libelle_c = _nom_c if _dep_c == dept_selection else f"{_nom_c} ({_dep_c})"
+                        _row_c['Commune'] = _libelle_c
+                        rows_comparaison.append(_row_c)
+                        communes_comp_retenues.append((_libelle_c, _nom_c, _dep_c))
 
-            # Historique des communes de comparaison
-            hist_comparaison = {}
-            _hist_principal = globals().get('df_historical_kpi')
-            if _hist_principal is not None and not _hist_principal.empty:
-                hist_comparaison[commune_selectionnee] = _hist_principal
-            with st.spinner("Chargement de l'historique des communes de comparaison..."):
-                with st.expander("🔧 Détails du chargement", expanded=False):
-                    for c in communes_comparaison:
-                        _df_h = fetch_historical_commune_data(c, dept_selection)
-                        if not _df_h.empty:
-                            hist_comparaison[c] = calculate_historical_kpis(_df_h)
+                st.markdown(
+                    f"*{commune_selectionnee} comparée à : "
+                    f"{', '.join(l for l, _, _ in communes_comp_retenues) or '—'} ({annee_selection})*"
+                )
+                st.dataframe(build_comparison_table(rows_comparaison), use_container_width=True, hide_index=True)
 
-            col_comp_1, col_comp_2 = st.columns(2)
-            with col_comp_1:
-                st.plotly_chart(create_radar_comparaison(rows_comparaison), use_container_width=True)
-            with col_comp_2:
-                if hist_comparaison:
-                    st.plotly_chart(create_score_comparaison_chart(hist_comparaison), use_container_width=True)
-                else:
-                    st.info("Historique indisponible pour les communes sélectionnées.")
+                # Historique des communes de comparaison
+                hist_comparaison = {}
+                _hist_principal = globals().get('df_historical_kpi')
+                if _hist_principal is not None and not _hist_principal.empty:
+                    hist_comparaison[commune_selectionnee] = _hist_principal
+                with st.spinner("Chargement de l'historique des communes de comparaison..."):
+                    with st.expander("🔧 Détails du chargement", expanded=False):
+                        for _libelle_c, _nom_c, _dep_c in communes_comp_retenues:
+                            _df_h = fetch_historical_commune_data(_nom_c, _dep_c)
+                            if not _df_h.empty:
+                                hist_comparaison[_libelle_c] = calculate_historical_kpis(_df_h)
 
-            comparaison_pdf = {'rows': rows_comparaison, 'hist': hist_comparaison}
+                col_comp_1, col_comp_2 = st.columns(2)
+                with col_comp_1:
+                    st.plotly_chart(create_radar_comparaison(rows_comparaison), use_container_width=True)
+                with col_comp_2:
+                    if hist_comparaison:
+                        st.plotly_chart(create_score_comparaison_chart(hist_comparaison), use_container_width=True)
+                    else:
+                        st.info("Historique indisponible pour les communes sélectionnées.")
+
+                comparaison_pdf = {'rows': rows_comparaison, 'hist': hist_comparaison}
+            except Exception as e:
+                comparaison_pdf = None
+                st.error(f"⚠️ La comparaison n'a pas pu être affichée : {e}")
 
         # === EXPORT PDF ===
         st.markdown("---")

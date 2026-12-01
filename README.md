@@ -104,6 +104,7 @@ Sélectionner une commune pour accéder à :
 - **Historique pluriannuel** : 2019-2024
 - **Tableau de normalisation** : Transformation des données
 - **Graphiques individuels** : 4 indicateurs distincts
+- **Comparaison avec 3 autres communes** de n'importe quel département (France entière) : choisir le département, puis les communes ; les communes déjà retenues restent sélectionnées quand on change de département. Tableau, radar, évolution du score et section dédiée dans le PDF.
 
 ### 5. **Export Professionnel** 📄
 
